@@ -78,6 +78,11 @@ void CALL RSP_RomClosed(void);
 
 @property (nonatomic, strong) NSMutableSet *activeCheats;
 @property (nonatomic) m64p_plugin_type activePluginType;
+@property (nonatomic, assign) BOOL didOpenROM;
+@property (nonatomic, assign) BOOL didStartEmulationThread;
+@property (nonatomic, assign) BOOL gameSaveStorageReady;
+
+- (struct file_storage *)currentGameSaveStorage;
 
 @end
 
@@ -112,6 +117,11 @@ static void *dlopen_N64DeltaCore()
     dladdr((void *)dlopen_N64DeltaCore, &info);
     
     return dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+}
+
+static dispatch_time_t N64DeltaDispatchDeadline(NSTimeInterval timeout)
+{
+    return dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC));
 }
 
 static void MupenGetKeys(int Control, BUTTONS *Keys)
@@ -246,7 +256,10 @@ static int MupenOpenAudio(AUDIO_INFO info)
     
     SetIsNTSC();
     
-    return M64ERR_SUCCESS;
+    // Mupen64Plus treats InitiateAudio as a boolean callback: non-zero means
+    // success. Returning M64ERR_SUCCESS (0) makes plugin_start_audio report
+    // M64ERR_PLUGIN_FAIL and prevents the video plug-in from ever starting.
+    return 1;
 }
 
 static void MupenSetAudioSpeed(int percent)
@@ -288,6 +301,20 @@ static void MupenSetAudioSpeed(int percent)
 - (void)startWithGameURL:(NSURL *)gameURL
 {
     self.gameURL = gameURL;
+    self.running = NO;
+    self.didOpenROM = NO;
+    self.didStartEmulationThread = NO;
+    self.gameSaveStorageReady = NO;
+
+    // These semaphores are session-scoped. The emulation loop signals
+    // endFrameSemaphore once while it exits so a failed session cannot leave
+    // DeltaCore blocked forever. Reusing that signal in the next session can
+    // make startWithGameURL: return before main_run() has initialized g_dev,
+    // and the subsequent save load then dereferences storage from the previous
+    // session. Give every ROM a clean synchronization state instead.
+    self.beginFrameSemaphore = dispatch_semaphore_create(0);
+    self.endFrameSemaphore = dispatch_semaphore_create(0);
+    self.stopEmulationSemaphore = dispatch_semaphore_create(0);
     
     /* Copy .ini files */
     NSArray<NSString *> *iniFiles = @[@"GLideN64", @"GLideN64.custom", @"mupen64plus"];
@@ -295,6 +322,12 @@ static void MupenSetAudioSpeed(int percent)
     {
         NSURL *sourceURL = [N64EmulatorBridge.n64Resources URLForResource:filename withExtension:@"ini"];
         NSURL *destinationURL = [[N64EmulatorBridge.coreDirectoryURL URLByAppendingPathComponent:filename] URLByAppendingPathExtension:@"ini"];
+
+        if (sourceURL == nil)
+        {
+            NSLog(@"Missing N64 ini resource: %@", filename);
+            continue;
+        }
         
         if ([[NSFileManager defaultManager] fileExistsAtPath:destinationURL.path isDirectory:nil])
         {
@@ -309,7 +342,16 @@ static void MupenSetAudioSpeed(int percent)
     }
     
     /* Prepare Emulation */
-    CoreStartup(FRONTEND_API_VERSION, self.configDirectoryURL.fileSystemRepresentation, N64EmulatorBridge.coreDirectoryURL.fileSystemRepresentation, (__bridge void *)self, MupenDebugCallback, (__bridge void *)self, MupenStateCallback);
+    m64p_error startupStatus = CoreStartup(FRONTEND_API_VERSION, self.configDirectoryURL.fileSystemRepresentation, N64EmulatorBridge.coreDirectoryURL.fileSystemRepresentation, (__bridge void *)self, MupenDebugCallback, (__bridge void *)self, MupenStateCallback);
+    // This bridge is a process-wide singleton. Closing one ROM leaves Mupen's
+    // core initialized so its attached video/RSP plug-ins can be reused by the
+    // next N64 session. CoreStartup therefore returns ALREADY_INIT after the
+    // first game; that is a valid re-entry state, not a launch failure.
+    if (startupStatus != M64ERR_SUCCESS && startupStatus != M64ERR_ALREADY_INIT)
+    {
+        NSLog(@"Mupen CoreStartup failed with error: %i", startupStatus);
+        return;
+    }
     
     /* Configure Core */
     m64p_handle config;
@@ -375,6 +417,7 @@ static void MupenSetAudioSpeed(int percent)
         NSLog(@"Error loading ROM at path: %@\n Error code was: %i", gameURL, openStatus);
         return;
     }
+    self.didOpenROM = YES;
     
     
     /* Prepare Audio */
@@ -382,13 +425,23 @@ static void MupenSetAudioSpeed(int percent)
     audio.aiLenChanged = MupenAudioLenChanged;
     audio.initiateAudio = MupenOpenAudio;
     audio.setSpeedFactor = MupenSetAudioSpeed;
-    plugin_start(M64PLUGIN_AUDIO);
+    m64p_error audioStatus = plugin_start(M64PLUGIN_AUDIO);
+    if (audioStatus != M64ERR_SUCCESS)
+    {
+        NSLog(@"Failed to start N64 audio plugin. Error code: %i", audioStatus);
+        return;
+    }
     
     /* Prepare Input */
     input.getKeys = MupenGetKeys;
     input.initiateControllers = MupenInitiateControllers;
     input.controllerCommand = MupenControllerCommand;
-    plugin_start(M64PLUGIN_INPUT);
+    m64p_error inputStatus = plugin_start(M64PLUGIN_INPUT);
+    if (inputStatus != M64ERR_SUCCESS)
+    {
+        NSLog(@"Failed to start N64 input plugin. Error code: %i", inputStatus);
+        return;
+    }
         
     if (![self didLoadPlugins])
     {
@@ -409,19 +462,32 @@ static void MupenSetAudioSpeed(int percent)
 #endif
         
         BOOL didLoadVideoPlugin = [self loadPlugin:@"N64DeltaCore_Video" type:M64PLUGIN_GFX];
-        NSAssert(didLoadVideoPlugin, @"Failed to load video plugin.");
+        if (!didLoadVideoPlugin)
+        {
+            NSLog(@"Failed to load N64 video plugin.");
+            return;
+        }
         
         BOOL didLoadRSPPlugin = [self loadPlugin:@"N64DeltaCore_RSP" type:M64PLUGIN_RSP];
-        NSAssert(didLoadRSPPlugin, @"Failed to load RSP plugin.");
+        if (!didLoadRSPPlugin)
+        {
+            NSLog(@"Failed to load N64 RSP plugin.");
+            return;
+        }
         
         self.didLoadPlugins = YES;
     }
     
     self.running = YES;
+    self.didStartEmulationThread = YES;
     
     [NSThread detachNewThreadSelector:@selector(startEmulationLoop) toTarget:self withObject:nil];
     
-    dispatch_semaphore_wait(self.endFrameSemaphore, DISPATCH_TIME_FOREVER);
+    long waitResult = dispatch_semaphore_wait(self.endFrameSemaphore, N64DeltaDispatchDeadline(3.0));
+    if (waitResult != 0)
+    {
+        NSLog(@"Timed out waiting for first N64 frame.");
+    }
 }
 
 - (void)startEmulationLoop
@@ -430,23 +496,50 @@ static void MupenSetAudioSpeed(int percent)
     {
         [self.videoRenderer prepare];
         
-        CoreDoCommand(M64CMD_EXECUTE, 0, NULL);
+        m64p_error executeStatus = CoreDoCommand(M64CMD_EXECUTE, 0, NULL);
+        if (executeStatus != M64ERR_SUCCESS)
+        {
+            NSLog(@"Mupen execute failed with error: %i", executeStatus);
+        }
         
+        dispatch_semaphore_signal(self.endFrameSemaphore);
         dispatch_semaphore_signal(self.stopEmulationSemaphore);
     }
 }
 
 - (void)stop
 {
+    if (![self didStartEmulationThread])
+    {
+        if ([self didOpenROM])
+        {
+            CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
+        }
+
+        [self.activeCheats removeAllObjects];
+
+        self.didOpenROM = NO;
+        self.gameSaveStorageReady = NO;
+        self.running = NO;
+        return;
+    }
+
     CoreDoCommand(M64CMD_STOP, 0, NULL);
     
     dispatch_semaphore_signal(self.beginFrameSemaphore);
-    dispatch_semaphore_wait(self.stopEmulationSemaphore, DISPATCH_TIME_FOREVER);
+    long waitResult = dispatch_semaphore_wait(self.stopEmulationSemaphore, N64DeltaDispatchDeadline(2.0));
+    if (waitResult != 0)
+    {
+        NSLog(@"Timed out waiting for N64 emulation thread to stop.");
+    }
     
     CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
     
     [self.activeCheats removeAllObjects];
     
+    self.didOpenROM = NO;
+    self.didStartEmulationThread = NO;
+    self.gameSaveStorageReady = NO;
     self.running = NO;    
 }
 
@@ -464,9 +557,18 @@ static void MupenSetAudioSpeed(int percent)
 
 - (void)runFrameAndProcessVideo:(BOOL)processVideo
 {
+    if (![self didStartEmulationThread])
+    {
+        return;
+    }
+
     dispatch_semaphore_signal(self.beginFrameSemaphore);
     
-    dispatch_semaphore_wait(self.endFrameSemaphore, DISPATCH_TIME_FOREVER);
+    long waitResult = dispatch_semaphore_wait(self.endFrameSemaphore, N64DeltaDispatchDeadline(0.25));
+    if (waitResult != 0)
+    {
+        NSLog(@"Timed out waiting for N64 frame.");
+    }
 }
 
 #pragma mark - Inputs -
@@ -534,19 +636,11 @@ static void MupenSetAudioSpeed(int percent)
 
 - (void)saveGameSaveToURL:(NSURL *)url
 {
-    struct file_storage *storage = NULL;
-    
-    if (g_dev.cart.use_flashram == -1)
+    struct file_storage *storage = [self currentGameSaveStorage];
+    if (storage == NULL)
     {
-        storage = (struct file_storage *)g_dev.cart.sram.storage;
-    }
-    else if (g_dev.cart.use_flashram == 0)
-    {
-        storage = (struct file_storage *)g_dev.cart.eeprom.storage;
-    }
-    else if (g_dev.cart.use_flashram == 1)
-    {
-        storage = (struct file_storage *)g_dev.cart.flashram.storage;
+        NSLog(@"Skipping N64 save. No active game save storage.");
+        return;
     }
     
     NSData *data = [NSData dataWithBytes:storage->data length:storage->size];
@@ -555,19 +649,11 @@ static void MupenSetAudioSpeed(int percent)
 
 - (void)loadGameSaveFromURL:(NSURL *)url
 {
-    struct file_storage *storage = NULL;
-    
-    if (g_dev.cart.use_flashram == -1)
+    struct file_storage *storage = [self currentGameSaveStorage];
+    if (storage == NULL)
     {
-        storage = (struct file_storage *)g_dev.cart.sram.storage;
-    }
-    else if (g_dev.cart.use_flashram == 0)
-    {
-        storage = (struct file_storage *)g_dev.cart.eeprom.storage;
-    }
-    else if (g_dev.cart.use_flashram == 1)
-    {
-        storage = (struct file_storage *)g_dev.cart.flashram.storage;
+        NSLog(@"Skipping N64 load. No active game save storage.");
+        return;
     }
     
     NSData *saveData = [NSData dataWithContentsOfURL:url];
@@ -577,7 +663,12 @@ static void MupenSetAudioSpeed(int percent)
     }
     else
     {
-        memcpy(storage->data, saveData.bytes, storage->size);
+        NSUInteger copyLength = MIN((NSUInteger)storage->size, saveData.length);
+        memcpy(storage->data, saveData.bytes, copyLength);
+        if (copyLength < storage->size)
+        {
+            memset(storage->data + copyLength, 0xFF, storage->size - copyLength);
+        }
     }
 }
 
@@ -650,6 +741,10 @@ static void MupenSetAudioSpeed(int percent)
 
 - (void)videoInterrupt
 {
+    // main_run() initializes g_dev before the video plug-in can present its
+    // first frame. Only from this point is its game-save storage current and
+    // safe to access.
+    self.gameSaveStorageReady = YES;
     dispatch_semaphore_signal(self.endFrameSemaphore);
     
     dispatch_semaphore_wait(self.beginFrameSemaphore, DISPATCH_TIME_FOREVER);
@@ -669,8 +764,22 @@ static void MupenSetAudioSpeed(int percent)
     NSString *pluginPath = [[[NSBundle mainBundle] privateFrameworksPath] stringByAppendingPathComponent:frameworkPath];
     
     m64p_dynlib_handle pluginHandle = dlopen([pluginPath fileSystemRepresentation], RTLD_LAZY | RTLD_LOCAL);
+    if (pluginHandle == NULL)
+    {
+        NSLog(@"Unable to load N64 plugin %@ at %@. %s", pluginName, pluginPath, dlerror());
+        self.activePluginType = M64PLUGIN_NULL;
+        return NO;
+    }
+
     ptr_PluginStartup pluginStart = dlsym(pluginHandle, "PluginStartup");
 #endif
+
+    if (pluginStart == NULL)
+    {
+        NSLog(@"Missing PluginStartup symbol for plugin type %@, name: %@", @(type), pluginName);
+        self.activePluginType = M64PLUGIN_NULL;
+        return NO;
+    }
     
     m64p_error error = pluginStart(n64DeltaCoreHandle, (__bridge void *)self, MupenDebugCallback);
     if (error != M64ERR_SUCCESS)
@@ -695,6 +804,36 @@ static void MupenSetAudioSpeed(int percent)
 - (void)registerCallbackForType:(m64p_core_param)callbackType callback:(void (^)(void))callback
 {
     self.stateCallbacks[@(callbackType)] = callback;
+}
+
+- (struct file_storage *)currentGameSaveStorage
+{
+    if (![self didOpenROM] || ![self gameSaveStorageReady])
+    {
+        return NULL;
+    }
+
+    struct file_storage *storage = NULL;
+
+    if (g_dev.cart.use_flashram == -1)
+    {
+        storage = (struct file_storage *)g_dev.cart.sram.storage;
+    }
+    else if (g_dev.cart.use_flashram == 0)
+    {
+        storage = (struct file_storage *)g_dev.cart.eeprom.storage;
+    }
+    else if (g_dev.cart.use_flashram == 1)
+    {
+        storage = (struct file_storage *)g_dev.cart.flashram.storage;
+    }
+
+    if (storage == NULL || storage->data == NULL || storage->size == 0)
+    {
+        return NULL;
+    }
+
+    return storage;
 }
 
 #pragma mark - Getters/Setters -
